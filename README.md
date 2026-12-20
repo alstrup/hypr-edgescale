@@ -38,6 +38,20 @@ hl.workspace_rule({ workspace = "5", layout = "edgescale" })
 Rebuild after every Hyprland update; a build for another version refuses to load. Keep the checkout:
 the labels are read from it. Unload the plugin before loading a new build.
 
+To load it at login, and use the layout only when it did load:
+
+```lua
+hl.on("hyprland.start", function()
+  hl.exec_cmd("hyprctl plugin load ~/path/to/hypr-edgescale/edgescale.so")
+end)
+
+for _, plugin in ipairs(hl.get_loaded_plugins()) do
+  if plugin.name == "edgescale" then
+    hl.config({ general = { layout = "edgescale" } })
+  end
+end
+```
+
 ## Keys
 
 ```lua
@@ -73,3 +87,7 @@ hyprctl clients -j | jq -r '.[]|[.class,.title,.pid]|join("\t")' | /tmp/test-lab
 Young, and it uses Hyprland internals (`-fno-access-control`), so expect to fix it for new Hyprland
 versions. A bug in a plugin can crash the compositor. XWayland windows, and popups of miniatures,
 are little tested.
+
+## License
+
+BSD 3-Clause, see [LICENSE](LICENSE).
