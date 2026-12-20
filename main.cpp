@@ -20,6 +20,7 @@
 #include <vector>
 
 #include <linux/input-event-codes.h>
+#include <cairo/cairo.h>
 #include <sys/inotify.h>
 #include <unistd.h>
 
@@ -82,7 +83,9 @@ constexpr std::array<const char*, 3> LABELS = {"½", "¼", "⅛"};
 constexpr double TAB_W = 48, TAB_MIN = 7, TAB_MAX = 16; // "send to edge" tabs, in the gap above a window
 constexpr double SCALE_W = 34, SCALE_H = 24, GAP = 8; // scale buttons above a column
 constexpr double LABEL_H = 38, LABEL_PAD = 7;         // text above a miniature
-constexpr double PEEK_W = 26, PEEK_MAX = 0.75;       // the icon; size of a peek, at most this much of the work area
+constexpr double ICON_W = 22;                        // the two icons at the end of a label
+constexpr double PEEK_MAX = 0.75;                    // size of a peek, at most this much of the work area
+constexpr double HELP_LINE = 18;                     // key guide below a column
 constexpr double MIN_COLUMN = 180;                   // keeps the text readable at small scales
 constexpr double MAX_COLUMN = 0.4;                   // of the work area
 
@@ -304,7 +307,7 @@ struct SColumn {
     CBox                   bar; // scale buttons, global
 };
 
-enum eHit { HIT_NONE, HIT_MINI, HIT_PEEK, HIT_SEND, HIT_SCALE };
+enum eHit { HIT_NONE, HIT_MINI, HIT_PEEK, HIT_FULLSCREEN, HIT_SEND, HIT_SCALE };
 
 struct SHit {
     eHit        kind = HIT_NONE;
@@ -682,9 +685,9 @@ class CEdgeTiling : public ITiledAlgorithm {
         return {c.bar.x + i * SCALE_W, c.bar.y, SCALE_W - 2, SCALE_H};
     }
 
-    static CBox peekIcon(const SMini& m) {
+    static CBox iconBox(const SMini& m, eHit kind) {
         const auto& B = m.label.box;
-        return {B.x + B.w - PEEK_W, B.y, PEEK_W, B.h};
+        return {B.x + B.w - ICON_W * (kind == HIT_PEEK ? 2 : 1) - 2, B.y, ICON_W, B.h};
     }
 
     // Shows a miniature larger, until the pointer leaves its place in the column
@@ -712,8 +715,10 @@ class CEdgeTiling : public ITiledAlgorithm {
         for (int side : {LEFT, RIGHT}) {
             const auto& C = m_columns[side];
             for (const auto& m : C.minis) {
-                if (const CBox B = peekIcon(*m); B.containsPoint(pos))
-                    return {.kind = HIT_PEEK, .box = B, .target = m->target, .side = side};
+                for (const auto KIND : {HIT_PEEK, HIT_FULLSCREEN}) {
+                    if (const CBox B = iconBox(*m, KIND); B.containsPoint(pos))
+                        return {.kind = KIND, .box = B, .target = m->target, .side = side};
+                }
                 if (m->slot.containsPoint(pos) || m->label.box.containsPoint(pos))
                     return {.kind = HIT_MINI, .box = m->slot, .target = m->target, .side = side};
             }
@@ -743,6 +748,7 @@ class CEdgeTiling : public ITiledAlgorithm {
                 }
                 break;
             case HIT_PEEK: peek(peeked() && peeked()->target == h.target ? nullptr : h.target.lock()); break;
+            case HIT_FULLSCREEN: fullscreen(h.target.lock()); break;
             case HIT_SEND: minimize(h.target.lock(), h.side); break;
             case HIT_SCALE: setScale(h.side, h.scale); break;
             default: break;
@@ -955,6 +961,42 @@ std::map<std::pair<std::string, int>, SP<ITexture>> g_labels;
 std::set<void*>                                     g_drawn; // windows whose tabs were drawn this frame
 bool                                                g_inWindows = false;
 
+// Icons are drawn here, as fonts differ too much; used in place of a button's text
+constexpr const char* ICON_PEEK       = "icon:peek";
+constexpr const char* ICON_FULLSCREEN = "icon:fullscreen";
+
+SP<ITexture> iconTexture(const std::string& icon, int px) {
+    const auto SURFACE = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, px, px);
+    const auto CR      = cairo_create(SURFACE);
+    cairo_scale(CR, px / 12.0, px / 12.0); // a 12x12 grid
+    cairo_set_source_rgba(CR, 1, 1, 1, 1);
+    cairo_set_line_width(CR, 1.5);
+    cairo_set_line_cap(CR, CAIRO_LINE_CAP_ROUND);
+    cairo_set_line_join(CR, CAIRO_LINE_JOIN_ROUND);
+    if (icon == ICON_PEEK) {
+        cairo_arc(CR, 5, 5, 3.6, 0, 2 * M_PI);
+        cairo_move_to(CR, 7.8, 7.8);
+        cairo_line_to(CR, 11, 11);
+    } else {
+        for (const auto& [x, y] : {std::pair{1, 1}, {11, 1}, {11, 11}, {1, 11}}) { // four corners
+            const double DX = x < 6 ? 3 : -3, DY = y < 6 ? 3 : -3;
+            cairo_move_to(CR, x + DX, y);
+            cairo_line_to(CR, x, y);
+            cairo_line_to(CR, x, y + DY);
+        }
+    }
+    cairo_stroke(CR);
+    cairo_surface_flush(SURFACE);
+    auto tex = g_pHyprRenderer->createTexture(SURFACE);
+    cairo_destroy(CR);
+    cairo_surface_destroy(SURFACE);
+    return tex;
+}
+
+SP<ITexture> textOrIcon(const std::string& text, int px, CHyprColor color = CHyprColor(1, 1, 1, 1), int width = 0, int weight = 400) {
+    return text.starts_with("icon:") ? iconTexture(text, px) : g_pHyprRenderer->renderText(text, color, px, false, "", width, weight);
+}
+
 void drawButton(CRenderContext& ctx, PHLMONITOR mon, const CBox& global, const Vector2D& offset, const char* label, bool hovered, bool selected, double pt = 12) {
     const double SCALE = mon->m_scale;
     CBox         box   = global.copy().translate(offset - mon->m_position).scale(SCALE).round();
@@ -968,7 +1010,7 @@ void drawButton(CRenderContext& ctx, PHLMONITOR mon, const CBox& global, const V
     const int PT  = (int)std::round(pt * SCALE);
     auto&     tex = g_labels[{label, PT}];
     if (!tex)
-        tex = g_pHyprRenderer->renderText(label, CHyprColor(1, 1, 1, 1), PT);
+        tex = textOrIcon(label, PT);
     if (!tex || tex->m_size.x < 1)
         return;
 
@@ -1069,7 +1111,7 @@ void drawLabel(CRenderContext& ctx, PHLMONITOR mon, SMiniLabel& l, const Vector2
         const auto TEXT = [&](const std::string& s, double px, CHyprColor color, double width, int weight) -> SP<ITexture> {
             return s.empty() ? nullptr : g_pHyprRenderer->renderText(s, color, (int)std::round(px * SCALE), false, "", std::max(1, (int)width), weight);
         };
-        const double ROOM = BOX.w - PAD - PEEK_W * SCALE;
+        const double ROOM = BOX.w - PAD - (2 * ICON_W + 4) * SCALE;
         l.badge           = TEXT(l.text.badge, 11, CHyprColor(1, 1, 1, 1), ROOM / 3, 700);
         l.top             = TEXT(l.text.top, 13, CHyprColor(1, 1, 1, 1), ROOM - (l.badge ? l.badge->m_size.x + 2 * PAD : 0), 700);
         l.state           = TEXT(WORD, 11, COLOR, ROOM, 700);
@@ -1095,9 +1137,94 @@ void drawLabel(CRenderContext& ctx, PHLMONITOR mon, SMiniLabel& l, const Vector2
     drawTexture(ctx, l.sub, {BOX.x + PAD + (l.state ? l.state->m_size.x + PAD : 0), Y + TOPH});
     if (l.badge) {
         const Vector2D SIZE = l.badge->m_size;
-        const CBox     PILL = CBox{BOX.x + BOX.w - PEEK_W * SCALE - SIZE.x - PAD, Y + (TOPH - SIZE.y) / 2, SIZE.x + PAD, SIZE.y}.round();
+        const CBox     PILL = CBox{BOX.x + BOX.w - (2 * ICON_W + 4) * SCALE - SIZE.x - PAD, Y + (TOPH - SIZE.y) / 2, SIZE.x + PAD, SIZE.y}.round();
         RECT(PILL, CHyprColor(0.25, 0.45, 0.85, 1.0), PILL.h / 2);
         drawTexture(ctx, l.badge, PILL.pos() + Vector2D{PAD / 2, 0.0});
+    }
+}
+
+// Super+drag and friends must keep working on our controls; caps and num lock don't count.
+eClick clickKind() {
+    const auto MODS = g_pInputManager->getModsFromAllKBs();
+    const auto HAS  = [&](auto m) { return (MODS & m) != Input::HL_MODIFIER_NONE; };
+    const bool SHIFT = HAS(Input::HL_MODIFIER_SHIFT), CTRL = HAS(Input::HL_MODIFIER_CTRL), ALT = HAS(Input::HL_MODIFIER_ALT);
+    if (HAS(Input::HL_MODIFIER_META) || SHIFT + CTRL + ALT > 1)
+        return CLICK_IGNORE;
+    return SHIFT ? CLICK_SWAP : CTRL ? CLICK_FULLSCREEN : ALT ? CLICK_POP : CLICK_TILE;
+}
+
+// ---- key guide, while the pointer is on a miniature
+
+constexpr std::array<std::pair<const char*, const char*>, 5> HELP = {{
+    {"Click", "tile"}, {"Shift", "swap with closest"}, {"Ctrl", "fullscreen"}, {"Alt", "pop out"}, {ICON_PEEK, "peek"}, // in the order of eClick
+}};
+
+struct SHelp {
+    CBox         box; // global
+    PHLWORKSPACE ws;
+    int          current = -1;
+    bool         operator==(const SHelp&) const = default;
+} g_help;
+
+std::map<std::string, SP<ITexture>> g_helpText;
+
+void updateHelp() {
+    SHelp now;
+    if (g_hover.kind == HIT_MINI || g_hover.kind == HIT_PEEK || g_hover.kind == HIT_FULLSCREEN) {
+        for (const auto* L : CEdgeTiling::s_all) {
+            if (!L->findMini(g_hover.target.lock()))
+                continue;
+            const auto&  LAST = L->m_columns[g_hover.side].minis.back();
+            const double Y    = LAST->slot.y + LAST->slot.h + 2 * GAP;
+            const double H    = HELP.size() * HELP_LINE + 2 * LABEL_PAD;
+            if (Y + H <= L->m_full.y + L->m_full.h)
+                now = {CBox{LAST->label.box.x, Y, LAST->label.box.w, H}.round(), L->workspace(),
+                       g_hover.kind == HIT_PEEK       ? 4 :
+                           g_hover.kind == HIT_FULLSCREEN ? (int)CLICK_FULLSCREEN :
+                                                            (int)clickKind()};
+        }
+    }
+    if (now == g_help)
+        return;
+    for (const auto& b : {g_help.box, now.box}) {
+        if (!b.empty())
+            g_pHyprRenderer->damageBox(b.copy().expand(2));
+    }
+    g_help = now;
+}
+
+void drawHelp(CRenderContext& ctx, PHLMONITOR mon, PHLWORKSPACE ws) {
+    if (g_help.ws != ws || g_help.box.empty())
+        return;
+    const double SCALE = mon->m_scale, PAD = LABEL_PAD * SCALE, LINE = HELP_LINE * SCALE, KEYW = 44 * SCALE;
+    const CBox   BOX   = g_help.box.copy().translate(ws->m_renderOffset->value() - mon->m_position).scale(SCALE).round();
+
+    const auto   RECT = [&](const CBox& box, CHyprColor color) {
+        CRectPassElement::SRectData rect;
+        rect.box   = box;
+        rect.round = (int)std::round(5 * SCALE);
+        rect.color = color;
+        g_pHyprRenderer->addPassElement(ctx, makeUnique<CRectPassElement>(rect));
+    };
+    const auto TEXT = [&](const char* text, bool key, bool current, double x, double y, double width) {
+        const int PX  = (int)std::round(11 * SCALE);
+        auto&     tex = g_helpText[std::format("{}/{}/{}/{}/{}", text, key, current, PX, (int)width)];
+        if (!tex)
+            tex = textOrIcon(text, PX, key || current ? CHyprColor(1, 1, 1, 1) : CHyprColor(0.74, 0.77, 0.83, 1), std::max(1, (int)width), key ? 700 : 400);
+        if (tex)
+            drawTexture(ctx, tex, {x, y + (LINE - tex->m_size.y) / 2});
+    };
+
+    RECT(BOX, CHyprColor(0.10, 0.11, 0.14, 0.88));
+    for (size_t i = 0; i < HELP.size(); ++i) {
+        const double Y   = BOX.y + PAD + i * LINE;
+        const bool   CUR = (int)i == g_help.current;
+        if (CUR)
+            RECT(CBox{BOX.x + PAD / 2, Y, BOX.w - PAD, LINE}.round(), CHyprColor(0.25, 0.45, 0.85, 0.85));
+        TEXT(HELP[i].first, true, CUR, BOX.x + PAD, Y, KEYW);
+        TEXT(HELP[i].second, false, CUR, BOX.x + PAD + KEYW, Y, BOX.w - 2 * PAD - KEYW);
+        if (i == CLICK_FULLSCREEN)
+            TEXT(ICON_FULLSCREEN, true, CUR, BOX.x + BOX.w - PAD - 12 * SCALE, Y, KEYW);
     }
 }
 
@@ -1109,13 +1236,10 @@ struct SHint {
     bool         operator==(const SHint&) const = default;
 } g_hint;
 
-bool shiftHeld() {
-    return (g_pInputManager->getModsFromAllKBs() & Input::HL_MODIFIER_SHIFT) != Input::HL_MODIFIER_NONE;
-}
-
 void updateHint() {
+    updateHelp();
     SHint now;
-    if (g_hover.kind == HIT_MINI && shiftHeld()) {
+    if (g_hover.kind == HIT_MINI && clickKind() == CLICK_SWAP) {
         for (const auto* L : CEdgeTiling::s_all) {
             const auto M = L->findMini(g_hover.target.lock());
             const auto T = M ? L->closestTiled(M->slot) : nullptr;
@@ -1187,14 +1311,18 @@ void onRender(const Event::SRenderStageEvent& e) {
                 if (t.outside)
                     drawTab(ctx, e.monitor, t);
             }
+            drawHelp(ctx, e.monitor, ws);
             for (const auto& c : L->m_columns) {
                 if (c.minis.empty())
                     continue;
                 for (const auto& m : c.minis) {
                     drawLabel(ctx, e.monitor, m->label, ws->m_renderOffset->value());
-                    const CBox ICON = CEdgeTiling::peekIcon(*m);
-                    const CBox B    = CBox{ICON.middle() - Vector2D{9, 9}, {18, 18}}.round();
-                    drawButton(ctx, e.monitor, B, ws->m_renderOffset->value(), "⤢", hovered(HIT_PEEK, ICON), L->peeked() == m, 12);
+                    for (const auto KIND : {HIT_PEEK, HIT_FULLSCREEN}) {
+                        const CBox ICON = CEdgeTiling::iconBox(*m, KIND);
+                        const CBox B    = CBox{ICON.middle() - Vector2D{9, 9}, {18, 18}}.round();
+                        drawButton(ctx, e.monitor, B, ws->m_renderOffset->value(), KIND == HIT_PEEK ? ICON_PEEK : ICON_FULLSCREEN, hovered(KIND, ICON),
+                                   KIND == HIT_PEEK && L->peeked() == m, 12);
+                    }
                 }
                 for (size_t i = 0; i < SCALES.size(); ++i) {
                     const CBox B = CEdgeTiling::scaleBox(c, i);
@@ -1261,7 +1389,7 @@ void setHover(const SHit& h) {
     if (g_hover == h)
         return;
     for (const auto& b : {g_hover, h}) {
-        if (b.kind == HIT_SEND || b.kind == HIT_SCALE || b.kind == HIT_PEEK)
+        if (b.kind == HIT_SEND || b.kind == HIT_SCALE || b.kind == HIT_PEEK || b.kind == HIT_FULLSCREEN)
             g_pHyprRenderer->damageBox(b.box.copy().expand(2));
     }
     g_hover = h;
@@ -1287,16 +1415,6 @@ void onMove(Event::SCallbackInfo& info) {
     const auto MON = State::monitorState()->query().vec(g_pInputManager->getMouseCoordsInternal()).run();
     if (MON && Pointer::mgr()->softwareLockedFor(MON))
         MON->scheduleFrame(Aquamarine::IOutput::AQ_SCHEDULE_CURSOR_MOVE);
-}
-
-// Super+drag and friends must keep working on our controls; caps and num lock don't count.
-eClick clickKind() {
-    const auto MODS = g_pInputManager->getModsFromAllKBs();
-    const auto HAS  = [&](auto m) { return (MODS & m) != Input::HL_MODIFIER_NONE; };
-    const bool SHIFT = HAS(Input::HL_MODIFIER_SHIFT), CTRL = HAS(Input::HL_MODIFIER_CTRL), ALT = HAS(Input::HL_MODIFIER_ALT);
-    if (HAS(Input::HL_MODIFIER_META) || SHIFT + CTRL + ALT > 1)
-        return CLICK_IGNORE;
-    return SHIFT ? CLICK_SWAP : CTRL ? CLICK_FULLSCREEN : ALT ? CLICK_POP : CLICK_TILE;
 }
 
 void onButton(const IPointer::SButtonEvent& e, Event::SCallbackInfo& info) {
@@ -1425,13 +1543,15 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
 
     watchAgents();
 
-    return {"edgescale", "Send tiled windows to the screen edges as live miniatures", "local", "0.10"};
+    return {"edgescale", "Send tiled windows to the screen edges as live miniatures", "local", "0.12"};
 }
 
 APICALL EXPORT void PLUGIN_EXIT() {
     unwatchAgents();
     g_listeners.clear();
     g_hint = {};
+    g_help = {};
+    g_helpText.clear();
     HyprlandAPI::removeAlgo(g_handle, "edgescale");
     for (const auto& w : Desktop::windowState()->windows()) {
         if (w)
