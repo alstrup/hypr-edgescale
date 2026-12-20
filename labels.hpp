@@ -11,8 +11,11 @@
 
 namespace labels {
 
+enum eAgentState { AGENT_NONE, AGENT_WORKING, AGENT_READY, AGENT_NEEDS_YOU, AGENT_FAILED };
+
 struct SLabel {
     std::string top, sub, badge;
+    eAgentState state = AGENT_NONE;
     bool        operator==(const SLabel&) const = default;
 };
 
@@ -25,6 +28,7 @@ inline std::string trim(std::string s) {
 
 struct SProc {
     std::string name, dir;
+    int         pid = 0;
 };
 
 inline std::string slurp(const std::string& path) {
@@ -80,7 +84,7 @@ inline SProc foreground(int pid) {
         s = s.substr(s.rfind('/') + 1);
         return s.starts_with('-') ? s.substr(1) : s; // login shells
     };
-    SProc r{.name = BASE(args[0])};
+    SProc r{.name = BASE(args[0]), .pid = fg};
     // name scripts after themselves rather than their interpreter
     static const std::regex INTERPRETER("(node|bun|deno|python[0-9.]*|ruby|perl)");
     if (std::regex_match(r.name, INTERPRETER)) {
@@ -97,6 +101,59 @@ inline SProc foreground(int pid) {
     const char*     HOME = getenv("HOME");
     r.dir                = HOME && CWD == HOME ? "~" : BASE(CWD);
     return r;
+}
+
+// ---- what an AI agent is doing
+
+// Directories whose changes may mean that an agent's state changed
+inline std::vector<std::string> agentDirs() {
+    const char* HOME = getenv("HOME");
+    const auto  H    = std::string{HOME ? HOME : ""};
+    return {H + "/.claude/sessions", H + "/.claude/agent-states", H + "/.gemini/antigravity-cli/agent-states"};
+}
+
+// Claude Code records busy/idle itself. Marker files named <id>.blocked, .failed, .idle and .prompted,
+// kept by hooks, add the rest; <id> is the process for Claude and the conversation for agy.
+inline eAgentState agentState(const SProc& p) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const char*     HOME = getenv("HOME");
+    if (!HOME || !p.pid)
+        return AGENT_NONE;
+
+    if (p.name == "claude") {
+        const auto  BASE    = std::string{HOME} + "/.claude/";
+        const auto  PID     = std::to_string(p.pid);
+        const auto  SESSION = slurp(BASE + "sessions/" + PID + ".json");
+        if (SESSION.empty())
+            return AGENT_NONE;
+        const auto HAS = [&](const char* what) { return fs::exists(BASE + "agent-states/" + PID + what, ec); };
+        if (HAS(".blocked"))
+            return AGENT_NEEDS_YOU;
+        if (HAS(".failed"))
+            return AGENT_FAILED;
+        static const std::regex STATUS(R"re("status"\s*:\s*"(\w+)")re");
+        std::smatch             m;
+        const auto              IS = std::regex_search(SESSION, m, STATUS) ? m[1].str() : "";
+        return IS == "busy" ? AGENT_WORKING : IS == "idle" ? AGENT_READY : IS == "waiting" ? AGENT_NEEDS_YOU : AGENT_NONE;
+    }
+
+    if (p.name == "agy") {
+        // the conversation it has open
+        for (const auto& fd : fs::directory_iterator("/proc/" + std::to_string(p.pid) + "/fd", ec)) {
+            const auto FILE = fs::read_symlink(fd.path(), ec);
+            if (ec || FILE.extension() != ".db" || FILE.parent_path().filename() != "conversations")
+                continue;
+            const auto MARK = (FILE.parent_path().parent_path() / "agent-states" / FILE.stem()).string();
+            const auto HAS  = [&](const char* what) { return fs::exists(MARK + what, ec); };
+            return HAS(".blocked") ? AGENT_NEEDS_YOU :
+                HAS(".failed")     ? AGENT_FAILED :
+                HAS(".idle") || HAS(".canceled") ? AGENT_READY :
+                HAS(".prompted")   ? AGENT_WORKING :
+                                     AGENT_NONE;
+        }
+    }
+    return AGENT_NONE;
 }
 
 // ---- rules
@@ -203,6 +260,8 @@ class CRules {
                     r.badge = B;
                 break;
             }
+            if (proc)
+                r.state = agentState(*proc);
         } catch (const std::exception&) {} // a title too complex for std::regex: fall through
         if (r.top.empty())
             r.top = title.empty() ? app(cls) : title;

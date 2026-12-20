@@ -14,7 +14,9 @@ re-layout; the compositor only draws it smaller, and it keeps updating.
 - **◀ ▶ above a window** (and below it, at the bottom of the screen): send it to that edge.
 - **½ ¼ ⅛ above a column**: scale of that side.
 - **Click a miniature or its label**: tile it again with the others.
-- **Shift+click a miniature or its label**: swap it with the closest tiled window.
+- **Shift+click a miniature or its label**: swap it with the closest tiled window. That window is
+  highlighted while you hold shift.
+- **⤢ on a label**: peek at the window larger, until the pointer leaves the miniature.
 
 With no gaps the buttons lie on the window itself. Special workspaces have none.
 
@@ -82,6 +84,18 @@ To try rules out, pipe lines of `class<TAB>title<TAB>pid` to the test program:
 g++ -std=c++23 test-labels.cpp -o /tmp/test-labels
 hyprctl clients -j | jq -r '.[]|[.class,.title,.pid]|join("\t")' | /tmp/test-labels labels.conf
 ```
+
+### AI agents
+
+The label of a parked terminal shows what the agent in it is doing: *working*, *ready*, *needs you* or
+*failed*.
+
+- **Claude Code**: working and ready come from `~/.claude/sessions`. The other two need hooks that
+  create and remove `~/.claude/agent-states/<pid>.blocked` and `<pid>.failed`.
+- **agy**: needs hooks that keep `<conversation id>.prompted`, `.idle`, `.blocked` and `.failed` in
+  `~/.gemini/antigravity-cli/agent-states`.
+
+These are internal files of those programs, so an update may break this.
 
 ## Status
 
