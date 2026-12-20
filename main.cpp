@@ -298,8 +298,21 @@ struct SMini {
     CBox        slot; // its place in the column; view->to differs while peeking
     Vector2D    size; // what the client was last given; frozen
     uint64_t    stamp = 0;
+    double      order = 0;     // in the column, increasing
     bool        full  = false; // shown fullscreen for now, keeps its place in the column
 };
+
+// Where windows were parked, by stable window id. Outlives the layout (config changes) and, through a
+// file, the plugin (updates), so that they go straight back.
+struct SParked {
+    int         side  = LEFT;
+    double      scale = 0.25, order = 0;
+    Vector2D    size;
+    uint64_t    stamp = 0;
+    std::string ws;
+};
+
+std::map<uint64_t, SParked> g_parked;
 
 struct SColumn {
     std::vector<SP<SMini>> minis; // top to bottom
@@ -356,6 +369,8 @@ class CEdgeTiling : public ITiledAlgorithm {
     // ---- tiled windows are dwindle's business
 
     void newTarget(SP<ITarget> t) override {
+        if (repark(t))
+            return;
         carve();
         m_dwindle->newTarget(t);
     }
@@ -366,7 +381,14 @@ class CEdgeTiling : public ITiledAlgorithm {
     }
 
     void removeTarget(SP<ITarget> t) override {
-        if (const auto M = takeMini(t)) {
+        if (const auto M = findMini(t)) {
+            const auto W  = t->window();
+            const auto WS = workspace();
+            for (int side : {LEFT, RIGHT}) {
+                if (W && WS && std::ranges::contains(m_columns[side].minis, M))
+                    g_parked[W->metadata().stableID()] = SParked{side, m_columns[side].scale, M->order, M->size, M->stamp, WS->addressableName()};
+            }
+            takeMini(t);
             release(M);
             recalculate();
             return;
@@ -466,7 +488,9 @@ class CEdgeTiling : public ITiledAlgorithm {
         const bool FOCUSED = Desktop::focusState()->window() == W;
         const auto m       = makeMini(t);
 
-        m_columns[side].minis.push_back(m);
+        auto& minis = m_columns[side].minis;
+        m->order    = minis.empty() ? 0 : minis.back()->order + 1;
+        minis.push_back(m);
         carve();
         m_dwindle->removeTarget(t);
         placeMinis();
@@ -588,6 +612,7 @@ class CEdgeTiling : public ITiledAlgorithm {
         W->setInputBlocked(Desktop::View::FOCUS_BLOCK_MONOCLE_INACTIVE, false);
 
         const auto PARKED = makeMini(OTHER);
+        PARKED->order     = M->order;
         for (auto& c : m_columns)
             std::ranges::replace(c.minis, M, PARKED);
 
@@ -848,6 +873,37 @@ class CEdgeTiling : public ITiledAlgorithm {
         v.damage();
     }
 
+    // Takes a window back to where it was parked, if this layout was only just (re)created
+    bool repark(const SP<ITarget>& t) {
+        const auto W  = t ? t->window() : nullptr;
+        const auto WS = workspace();
+        const auto IT = W ? g_parked.find(W->metadata().stableID()) : g_parked.end();
+        if (IT == g_parked.end())
+            return false;
+        const SParked P = IT->second;
+        g_parked.erase(IT);
+        if (!WS || WS->addressableName() != P.ws || !W->mapped() || std::chrono::steady_clock::now() - m_created > std::chrono::milliseconds(500))
+            return false;
+
+        const auto M = makeMini(t);
+        M->size      = P.size;
+        M->order     = P.order;
+        M->stamp     = P.stamp;
+        s_clock      = std::max(s_clock, P.stamp);
+        auto& c      = m_columns[P.side];
+        c.scale      = P.scale;
+        c.minis.insert(std::ranges::find_if(c.minis, [&](const auto& o) { return o->order > P.order; }), M);
+        carve();
+        placeMinis();
+        activate(M, M->slot);
+        if (Fullscreen::controller()->isFullscreen(W)) {
+            M->full = true;
+            W->setInputBlocked(Desktop::View::FOCUS_BLOCK_MONOCLE_INACTIVE, false);
+        } else
+            m_refocus = true;
+        return true;
+    }
+
     static CBox shownBox(PHLWINDOW w) {
         const auto TF = transformerOf(w);
         return TF && TF->active() ? TF->m_view->displayed() : fullBox(w);
@@ -949,6 +1005,7 @@ class CEdgeTiling : public ITiledAlgorithm {
     CBox                             m_full;
     WP<SMini>                        m_peek;
     bool                             m_refocus = false;
+    std::chrono::steady_clock::time_point m_created = std::chrono::steady_clock::now();
     CHyprSignalListener              m_focus;
 
     static inline uint64_t                  s_clock = 0;
@@ -1478,6 +1535,30 @@ void unwatchAgents() {
     g_inotify       = -1;
 }
 
+// ---------------------------------------------------------------- parked windows across plugin updates
+
+std::string parkedFile() {
+    return g_pCompositor->m_instancePath + "/edgescale";
+}
+
+void saveParked() {
+    std::ofstream f(parkedFile());
+    for (const auto& [id, p] : g_parked)
+        f << std::format("{} {} {} {} {} {} {} {}\n", id, p.side, p.scale, p.order, p.size.x, p.size.y, p.stamp, p.ws);
+}
+
+void loadParked() {
+    std::ifstream f(parkedFile());
+    uint64_t      id;
+    for (SParked p; f >> id >> p.side >> p.scale >> p.order >> p.size.x >> p.size.y >> p.stamp && std::getline(f >> std::ws, p.ws);) {
+        if ((p.side == LEFT || p.side == RIGHT) && p.scale >= 0.05 && p.scale <= 1 && p.size.x >= 1 && p.size.y >= 1)
+            g_parked[id] = p;
+    }
+    f.close();
+    std::error_code ec;
+    std::filesystem::remove(parkedFile(), ec);
+}
+
 } // namespace
 
 // ---------------------------------------------------------------- plugin
@@ -1538,12 +1619,14 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
             w->m_ruleApplicator->noAnim().set(true, Desktop::Types::PRIORITY_LAYOUT);
     }));
 
+    loadParked();
+
     if (!HyprlandAPI::addTiledAlgo(handle, "edgescale", &typeid(CEdgeTiling), [] { return makeUnique<CEdgeTiling>(); }))
         throw std::runtime_error("[edgescale] could not register layout");
 
     watchAgents();
 
-    return {"edgescale", "Send tiled windows to the screen edges as live miniatures", "local", "0.12"};
+    return {"edgescale", "Send tiled windows to the screen edges as live miniatures", "local", "0.13"};
 }
 
 APICALL EXPORT void PLUGIN_EXIT() {
@@ -1552,7 +1635,8 @@ APICALL EXPORT void PLUGIN_EXIT() {
     g_hint = {};
     g_help = {};
     g_helpText.clear();
-    HyprlandAPI::removeAlgo(g_handle, "edgescale");
+    HyprlandAPI::removeAlgo(g_handle, "edgescale"); // moves all windows out
+    saveParked();
     for (const auto& w : Desktop::windowState()->windows()) {
         if (w)
             dropTransformer(w);

@@ -20,6 +20,8 @@ re-layout; the compositor only draws it smaller, and it keeps updating.
 - **Alt+click**: pop it out, floating above everything and on all workspaces (as Omarchy's Super+O does).
 - **Magnifier on a label**: peek at the window larger, until the pointer leaves the miniature.
 
+Parked windows stay parked when the config or the plugin is reloaded, but not across logins.
+
 Pointing at a miniature lists these below the column, if there is room.
 
 With no gaps the buttons lie on the window itself. Special workspaces have none.
