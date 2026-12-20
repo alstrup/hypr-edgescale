@@ -16,6 +16,8 @@ re-layout; the compositor only draws it smaller, and it keeps updating.
 - **Click a miniature or its label**: tile it again with the others.
 - **Shift+click a miniature or its label**: swap it with the closest tiled window. That window is
   highlighted while you hold shift.
+- **Ctrl+click**: fullscreen. It goes back to its place at the edge when it leaves fullscreen.
+- **Alt+click**: pop it out, floating above everything and on all workspaces (as Omarchy's Super+O does).
 - **⤢ on a label**: peek at the window larger, until the pointer leaves the miniature.
 
 With no gaps the buttons lie on the window itself. Special workspaces have none.

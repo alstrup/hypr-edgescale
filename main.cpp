@@ -27,6 +27,7 @@
 #include <hyprland/src/Compositor.hpp>
 #include <hyprland/src/animation/AnimationManager.hpp>
 #include <hyprland/src/config/ConfigValue.hpp>
+#include <hyprland/src/config/shared/actions/ConfigActions.hpp>
 #include <hyprland/src/config/shared/animation/AnimationTree.hpp>
 #include <hyprland/src/config/shared/complex/ComplexDataTypes.hpp>
 #include <hyprland/src/config/values/types/StringValue.hpp>
@@ -294,6 +295,7 @@ struct SMini {
     CBox        slot; // its place in the column; view->to differs while peeking
     Vector2D    size; // what the client was last given; frozen
     uint64_t    stamp = 0;
+    bool        full  = false; // shown fullscreen for now, keeps its place in the column
 };
 
 struct SColumn {
@@ -318,6 +320,8 @@ struct SHit {
 
 SHit g_hover;
 
+enum eClick { CLICK_TILE, CLICK_SWAP, CLICK_FULLSCREEN, CLICK_POP, CLICK_IGNORE };
+
 class CEdgeTiling : public ITiledAlgorithm {
   public:
     CEdgeTiling() : m_dwindle(makeUnique<Tiled::CDwindleAlgorithm>()) {
@@ -330,8 +334,10 @@ class CEdgeTiling : public ITiledAlgorithm {
             // explicitly focusing a miniature (dock, alt-tab tools, focuswindow) means it is wanted back
             constexpr uint32_t IGNORED = Desktop::FOCUS_REASON_FFM | Desktop::FOCUS_REASON_WORKSPACE_CHANGE | Desktop::FOCUS_REASON_TOGGLE_SPECIAL_WORKSPACE |
                 Desktop::FOCUS_REASON_DESKTOP_STATE_CHANGE;
-            if (w && reason != Desktop::FOCUS_REASON_UNKNOWN && !(reason & IGNORED) && findMini(w->layoutTarget()))
-                restore(w->layoutTarget());
+            if (w && reason != Desktop::FOCUS_REASON_UNKNOWN && !(reason & IGNORED)) {
+                if (const auto M = findMini(w->layoutTarget()); M && !M->full)
+                    restore(w->layoutTarget());
+            }
         });
         s_all.push_back(this);
     }
@@ -470,6 +476,8 @@ class CEdgeTiling : public ITiledAlgorithm {
     }
 
     void restore(SP<ITarget> t) {
+        if (const auto M = findMini(t); M && M->full)
+            Fullscreen::controller()->setFullscreenMode(t->window(), Fullscreen::FSMODE_NONE);
         const auto M = takeMini(t);
         const auto W = t ? t->window() : nullptr;
         if (!M || !W)
@@ -493,6 +501,68 @@ class CEdgeTiling : public ITiledAlgorithm {
 
         if (Desktop::focusState()->window() != W)
             Desktop::focusState()->fullWindowFocus(W, Desktop::FOCUS_REASON_OTHER);
+    }
+
+    // Straight from the column, so that nothing is retiled. onFullscreen() takes it back.
+    void fullscreen(SP<ITarget> t) {
+        const auto M = findMini(t);
+        const auto W = t ? t->window() : nullptr;
+        if (!M || !W)
+            return;
+        if (peeked())
+            peek(nullptr);
+        M->full = true;
+        W->setInputBlocked(Desktop::View::FOCUS_BLOCK_MONOCLE_INACTIVE, false);
+        Desktop::focusState()->fullWindowFocus(W, Desktop::FOCUS_REASON_OTHER);
+        Fullscreen::controller()->setFullscreenMode(W, Fullscreen::FSMODE_FULLSCREEN);
+        if (M->full && !Fullscreen::controller()->isFullscreen(W))
+            onFullscreen(W); // refused
+    }
+
+    void onFullscreen(PHLWINDOW w) {
+        const auto M = findMini(w->layoutTarget());
+        if (!M || !M->full || Fullscreen::controller()->isFullscreen(w))
+            return;
+        M->full = false;
+        w->setInputBlocked(Desktop::View::FOCUS_BLOCK_MONOCLE_INACTIVE, true);
+        carve();
+        placeMinis();
+        // Hyprland drops transformers that are inactive, as ours was
+        if (!transformerOf(w))
+            w->effects().transformers()->emplace<CMiniTransformer>(M->view);
+        if (const auto MON = w->m_monitor.lock())
+            M->view->animateFrom(MON->logicalBox());
+        M->view->listenCommits();
+        damageAll();
+        m_refocus = true; // the windows that were below it can't take the focus yet
+    }
+
+    // Called before each frame
+    void refocus() {
+        if (!std::exchange(m_refocus, false))
+            return;
+        const auto W = Desktop::focusState()->window();
+        if (W && !findMini(W->layoutTarget()))
+            return;
+        if (const auto NEXT = recentTiled(nullptr))
+            Desktop::focusState()->fullWindowFocus(NEXT, Desktop::FOCUS_REASON_OTHER);
+    }
+
+    // Floating above everything and on all workspaces, set up like Omarchy's "pop" so its key undoes it
+    void pop(SP<ITarget> t) {
+        const auto W   = t ? t->window() : nullptr;
+        const auto MON = W ? W->m_monitor.lock() : nullptr;
+        if (!findMini(t) || !MON)
+            return;
+        namespace A = Config::Actions;
+        const Vector2D MAX = MON->logicalBox().size() * 0.9;
+        A::floatWindow(A::TOGGLE_ACTION_ENABLE, W); // takes it out of the column
+        A::resize({std::min(1300.0, MAX.x), std::min(900.0, MAX.y)}, false, W);
+        A::center(W);
+        A::pinWindow(A::TOGGLE_ACTION_ENABLE, W);
+        A::alterZOrder("top", W);
+        A::tag("+pop", W);
+        Desktop::focusState()->fullWindowFocus(W, Desktop::FOCUS_REASON_OTHER);
     }
 
     // Trades places with the closest tiled window; nothing else moves.
@@ -661,13 +731,16 @@ class CEdgeTiling : public ITiledAlgorithm {
         return {};
     }
 
-    void act(const SHit& h, bool shift) {
+    void act(const SHit& h, eClick click) {
         switch (h.kind) {
             case HIT_MINI:
-                if (shift)
-                    swapWithClosest(h.target.lock());
-                else
-                    restore(h.target.lock());
+                switch (click) {
+                    case CLICK_TILE: restore(h.target.lock()); break;
+                    case CLICK_SWAP: swapWithClosest(h.target.lock()); break;
+                    case CLICK_FULLSCREEN: fullscreen(h.target.lock()); break;
+                    case CLICK_POP: pop(h.target.lock()); break;
+                    default: break;
+                }
                 break;
             case HIT_PEEK: peek(peeked() && peeked()->target == h.target ? nullptr : h.target.lock()); break;
             case HIT_SEND: minimize(h.target.lock(), h.side); break;
@@ -869,6 +942,7 @@ class CEdgeTiling : public ITiledAlgorithm {
     UP<Tiled::CDwindleAlgorithm>     m_dwindle;
     CBox                             m_full;
     WP<SMini>                        m_peek;
+    bool                             m_refocus = false;
     CHyprSignalListener              m_focus;
 
     static inline uint64_t                  s_clock = 0;
@@ -1216,15 +1290,13 @@ void onMove(Event::SCallbackInfo& info) {
 }
 
 // Super+drag and friends must keep working on our controls; caps and num lock don't count.
-bool heldModifiers(bool allowShift) {
+eClick clickKind() {
     const auto MODS = g_pInputManager->getModsFromAllKBs();
-    if (!allowShift && shiftHeld())
-        return true;
-    for (const auto M : {Input::HL_MODIFIER_CTRL, Input::HL_MODIFIER_ALT, Input::HL_MODIFIER_META}) {
-        if ((MODS & M) != Input::HL_MODIFIER_NONE)
-            return true;
-    }
-    return false;
+    const auto HAS  = [&](auto m) { return (MODS & m) != Input::HL_MODIFIER_NONE; };
+    const bool SHIFT = HAS(Input::HL_MODIFIER_SHIFT), CTRL = HAS(Input::HL_MODIFIER_CTRL), ALT = HAS(Input::HL_MODIFIER_ALT);
+    if (HAS(Input::HL_MODIFIER_META) || SHIFT + CTRL + ALT > 1)
+        return CLICK_IGNORE;
+    return SHIFT ? CLICK_SWAP : CTRL ? CLICK_FULLSCREEN : ALT ? CLICK_POP : CLICK_TILE;
 }
 
 void onButton(const IPointer::SButtonEvent& e, Event::SCallbackInfo& info) {
@@ -1236,13 +1308,14 @@ void onButton(const IPointer::SButtonEvent& e, Event::SCallbackInfo& info) {
         return;
     }
 
-    if (!info.cancelled && e.button == BTN_LEFT && g_held == 0 && !heldModifiers(true)) {
+    const auto CLICK = clickKind();
+    if (!info.cancelled && e.button == BTN_LEFT && g_held == 0 && CLICK != CLICK_IGNORE) {
         const auto [L, H] = underCursor();
-        if (L && (H.kind == HIT_MINI || !shiftHeld())) { // shift only means something on miniatures
+        if (L && (H.kind == HIT_MINI || CLICK == CLICK_TILE)) { // modifiers only mean something on miniatures
             info.cancelled = true;
             g_swallowed.push_back(e.button);
             setHover({});
-            L->act(H, shiftHeld());
+            L->act(H, CLICK);
             return;
         }
     }
@@ -1317,6 +1390,8 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
     g_listeners.emplace_back(ev.render.stage.listen([](const Event::SRenderStageEvent& e) { onRender(e); }));
     g_listeners.emplace_back(ev.render.preChecks.listen([](PHLMONITOR mon) {
         if (mon) {
+            if (auto* L = CEdgeTiling::on(mon->m_activeWorkspace))
+                L->refocus();
             damageTabs(mon);
             refreshLabels(mon);
         }
@@ -1325,6 +1400,10 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
             if (const auto V = v.lock())
                 V->listenCommits();
         }
+    }));
+    g_listeners.emplace_back(ev.window.fullscreen.listen([](PHLWINDOW w) {
+        if (auto* L = CEdgeTiling::on(w->m_workspace))
+            L->onFullscreen(w);
     }));
     g_listeners.emplace_back(ev.window.title.listen([](PHLWINDOW w) {
         const auto* L = CEdgeTiling::on(w->m_workspace);
@@ -1346,7 +1425,7 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
 
     watchAgents();
 
-    return {"edgescale", "Send tiled windows to the screen edges as live miniatures", "local", "0.9"};
+    return {"edgescale", "Send tiled windows to the screen edges as live miniatures", "local", "0.10"};
 }
 
 APICALL EXPORT void PLUGIN_EXIT() {
