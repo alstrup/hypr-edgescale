@@ -14,6 +14,7 @@ re-layout; the compositor only draws it smaller, and it keeps updating.
 - **◀ ▶ above a window** (and below it, at the bottom of the screen): send it to that edge.
 - **½ ¼ ⅛ above a column**: scale of that side.
 - **Click a miniature or its label**: tile it again with the others.
+- **Shift+click a miniature or its label**: swap it with the closest tiled window.
 
 With no gaps the buttons lie on the window itself. Special workspaces have none.
 

@@ -448,31 +448,16 @@ class CEdgeTiling : public ITiledAlgorithm {
         if (!W || !tiled(t) || Fullscreen::controller()->isFullscreen(W))
             return;
 
-        const auto OLDTF = transformerOf(W);
-        const CBox START = OLDTF && OLDTF->active() ? OLDTF->m_view->displayed() : fullBox(W);
+        const CBox START   = shownBox(W);
         const bool FOCUSED = Desktop::focusState()->window() == W;
-        dropTransformer(W);
-
-        auto m          = makeShared<SMini>();
-        m->target       = t;
-        m->size         = fullBox(W, Desktop::View::IGeometric::GEOMETRIC_GOAL).size();
-        m->stamp        = ++s_clock;
-        m->view         = makeShared<SView>();
-        m->view->self   = m->view;
-        m->view->window = W;
+        const auto m       = makeMini(t);
 
         m_columns[side].minis.push_back(m);
         carve();
         m_dwindle->removeTarget(t);
         placeMinis();
 
-        W->effects().transformers()->emplace<CMiniTransformer>(m->view);
-        m->view->animateFrom(START);
-        m->view->listenCommits();
-        damageAll();
-
-        // Keeps it out of hit testing and directional focus. Clicks on it are handled by us.
-        W->setInputBlocked(Desktop::View::FOCUS_BLOCK_MONOCLE_INACTIVE, true);
+        activate(m, START);
         if (FOCUSED) {
             if (const auto NEXT = recentTiled(t))
                 Desktop::focusState()->fullWindowFocus(NEXT, Desktop::FOCUS_REASON_OTHER);
@@ -503,6 +488,42 @@ class CEdgeTiling : public ITiledAlgorithm {
 
         if (Desktop::focusState()->window() != W)
             Desktop::focusState()->fullWindowFocus(W, Desktop::FOCUS_REASON_OTHER);
+    }
+
+    // Trades places with the closest tiled window; nothing else moves.
+    void swapWithClosest(SP<ITarget> t) {
+        const auto M = findMini(t);
+        const auto W = t ? t->window() : nullptr;
+        if (!M || !W)
+            return;
+        const auto OTHER = closestTiled(M->view->to);
+        if (!OTHER) {
+            restore(t);
+            return;
+        }
+
+        const auto VIEW        = M->view;
+        const CBox START       = VIEW->displayed();
+        const CBox OTHER_START = shownBox(OTHER->window());
+        VIEW->damage();
+        VIEW->commits.clear();
+        W->setInputBlocked(Desktop::View::FOCUS_BLOCK_MONOCLE_INACTIVE, false);
+
+        const auto PARKED = makeMini(OTHER);
+        for (auto& c : m_columns)
+            std::ranges::replace(c.minis, M, PARKED);
+
+        carve();
+        m_dwindle->swapTargets(OTHER, t);
+        m_dwindle->recalculate();
+        placeMinis();
+
+        t->warpPositionSize(); // as in restore()
+        VIEW->mini = false;
+        VIEW->animateFrom(START);
+        activate(PARKED, OTHER_START);
+
+        Desktop::focusState()->fullWindowFocus(W, Desktop::FOCUS_REASON_OTHER);
     }
 
     void setScale(int side, double scale) {
@@ -607,9 +628,14 @@ class CEdgeTiling : public ITiledAlgorithm {
         return {};
     }
 
-    void act(const SHit& h) {
+    void act(const SHit& h, bool shift) {
         switch (h.kind) {
-            case HIT_MINI: restore(h.target.lock()); break;
+            case HIT_MINI:
+                if (shift)
+                    swapWithClosest(h.target.lock());
+                else
+                    restore(h.target.lock());
+                break;
             case HIT_SEND: minimize(h.target.lock(), h.side); break;
             case HIT_SCALE: setScale(h.side, h.scale); break;
             default: break;
@@ -697,6 +723,55 @@ class CEdgeTiling : public ITiledAlgorithm {
         if (!OLD.empty() && OLD != shown)
             v.animateFrom(OLD);
         v.damage();
+    }
+
+    static CBox shownBox(PHLWINDOW w) {
+        const auto TF = transformerOf(w);
+        return TF && TF->active() ? TF->m_view->displayed() : fullBox(w);
+    }
+
+    static SP<SMini> makeMini(SP<ITarget> t) {
+        const auto W = t->window();
+        dropTransformer(W);
+        auto m          = makeShared<SMini>();
+        m->target       = t;
+        m->size         = fullBox(W, Desktop::View::IGeometric::GEOMETRIC_GOAL).size();
+        m->stamp        = ++s_clock;
+        m->view         = makeShared<SView>();
+        m->view->self   = m->view;
+        m->view->window = W;
+        return m;
+    }
+
+    // To be called once it has its place
+    void activate(const SP<SMini>& m, const CBox& start) {
+        const auto W = m->view->window.lock();
+        W->effects().transformers()->emplace<CMiniTransformer>(m->view);
+        m->view->animateFrom(start);
+        m->view->listenCommits();
+        // Keeps it out of hit testing and directional focus. Clicks on it are handled by us.
+        W->setInputBlocked(Desktop::View::FOCUS_BLOCK_MONOCLE_INACTIVE, true);
+        damageAll();
+    }
+
+    // Smallest gap between the boxes; among equals, the one whose centre is nearest
+    SP<ITarget> closestTiled(const CBox& box) const {
+        SP<ITarget>               best;
+        std::pair<double, double> bestDist;
+        for (const auto& n : m_dwindle->m_dwindleNodesData) {
+            const auto T = n && !n->isNode ? n->pTarget.lock() : nullptr;
+            if (!T || !T->window())
+                continue;
+            const CBox                      B  = T->position();
+            const double                    DX = std::max({0.0, B.x - box.x - box.w, box.x - B.x - B.w});
+            const double                    DY = std::max({0.0, B.y - box.y - box.h, box.y - B.y - B.h});
+            const std::pair<double, double> DIST{std::round(std::hypot(DX, DY)), B.middle().distance(box.middle())};
+            if (!best || DIST < bestDist) {
+                best     = T;
+                bestDist = DIST;
+            }
+        }
+        return best;
     }
 
     void release(const SP<SMini>& m) {
@@ -1007,10 +1082,16 @@ void onMove(Event::SCallbackInfo& info) {
         MON->scheduleFrame(Aquamarine::IOutput::AQ_SCHEDULE_CURSOR_MOVE);
 }
 
+bool shiftHeld() {
+    return (g_pInputManager->getModsFromAllKBs() & Input::HL_MODIFIER_SHIFT) != Input::HL_MODIFIER_NONE;
+}
+
 // Super+drag and friends must keep working on our controls; caps and num lock don't count.
-bool heldModifiers() {
+bool heldModifiers(bool allowShift) {
     const auto MODS = g_pInputManager->getModsFromAllKBs();
-    for (const auto M : {Input::HL_MODIFIER_SHIFT, Input::HL_MODIFIER_CTRL, Input::HL_MODIFIER_ALT, Input::HL_MODIFIER_META}) {
+    if (!allowShift && shiftHeld())
+        return true;
+    for (const auto M : {Input::HL_MODIFIER_CTRL, Input::HL_MODIFIER_ALT, Input::HL_MODIFIER_META}) {
         if ((MODS & M) != Input::HL_MODIFIER_NONE)
             return true;
     }
@@ -1026,13 +1107,13 @@ void onButton(const IPointer::SButtonEvent& e, Event::SCallbackInfo& info) {
         return;
     }
 
-    if (!info.cancelled && e.button == BTN_LEFT && g_held == 0 && !heldModifiers()) {
+    if (!info.cancelled && e.button == BTN_LEFT && g_held == 0 && !heldModifiers(true)) {
         const auto [L, H] = underCursor();
-        if (L) {
+        if (L && (H.kind == HIT_MINI || !shiftHeld())) { // shift only means something on miniatures
             info.cancelled = true;
             g_swallowed.push_back(e.button);
             setHover({});
-            L->act(H);
+            L->act(H, shiftHeld());
             return;
         }
     }
@@ -1090,7 +1171,7 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
     if (!HyprlandAPI::addTiledAlgo(handle, "edgescale", &typeid(CEdgeTiling), [] { return makeUnique<CEdgeTiling>(); }))
         throw std::runtime_error("[edgescale] could not register layout");
 
-    return {"edgescale", "Send tiled windows to the screen edges as live miniatures", "local", "0.7"};
+    return {"edgescale", "Send tiled windows to the screen edges as live miniatures", "local", "0.8"};
 }
 
 APICALL EXPORT void PLUGIN_EXIT() {
